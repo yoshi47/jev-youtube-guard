@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   buildJevRequest,
+  CACHE_VERSION,
+  canWriteClassificationCache,
   classifyVideo,
   compareVersions,
   getVideoKey,
@@ -301,6 +303,133 @@ describe("Userscript policy", () => {
     expect(policy.isDebugEnabled("https://www.youtube.com/watch?v=abc")).toBe(false);
     expect(policy.isDebugEnabled("not a url")).toBe(false);
   });
+
+  it("prefers metadata keyed to the current video over a stale DOM/player", () => {
+    const stalePlayer = {
+      videoId: "old-video",
+      title: "Ghosting hurts so much!",
+      author: "BBC Learning English",
+      description: "old description",
+      found: true,
+      fromPlayer: true,
+    };
+    const html = {
+      title: "Feed your brain",
+      channel: "BBC Learning English",
+      description: "new description",
+    };
+    const dom = {
+      title: "Ghosting hurts so much!",
+      channel: "BBC Learning English",
+      description: "old description",
+    };
+
+    // The player response still belongs to the previous video, so the keyed
+    // HTML wins even though the stale DOM is available.
+    expect(policy.pickMetadata("FZDImEiPgMk", stalePlayer, html, dom, true)).toEqual({
+      source: "html fetch",
+      title: "Feed your brain",
+      channel: "BBC Learning English",
+      description: "new description",
+    });
+
+    // A matching player response is the fastest reliable source.
+    expect(
+      policy.pickMetadata(
+        "FZDImEiPgMk",
+        {
+          ...stalePlayer,
+          videoId: "FZDImEiPgMk",
+          title: "Feed your brain",
+          description: "new description",
+        },
+        null,
+        dom,
+        true,
+      ),
+    ).toEqual({
+      source: "player response",
+      title: "Feed your brain",
+      channel: "BBC Learning English",
+      description: "new description",
+    });
+
+    // Before the grace period, stale DOM must not be returned.
+    expect(policy.pickMetadata("FZDImEiPgMk", stalePlayer, null, dom, false)).toBeNull();
+
+    // After the grace period, DOM is the last resort when no player response
+    // is available. (The caller's shouldUseDom gate rejects a stale player.)
+    expect(policy.pickMetadata("FZDImEiPgMk", { fromPlayer: false }, null, dom, true)).toEqual({
+      source: "dom",
+      title: "Ghosting hurts so much!",
+      channel: "BBC Learning English",
+      description: "old description",
+    });
+  });
+
+  it("gates DOM fallback on player identity, HTML availability, and grace", () => {
+    const matching = { videoId: "new", fromPlayer: true };
+    const mismatched = { videoId: "old", fromPlayer: true };
+    const unverified = { videoId: "", fromPlayer: true };
+    const absent = { fromPlayer: false };
+
+    expect(policy.shouldUseDom(matching, "new", false, 2_000, 1_500)).toBe(true);
+    expect(policy.shouldUseDom(mismatched, "new", false, 2_000, 1_500)).toBe(false);
+    expect(policy.shouldUseDom(unverified, "new", false, 2_000, 1_500)).toBe(false);
+    expect(policy.shouldUseDom(absent, "new", false, 1_000, 1_500)).toBe(false);
+    expect(policy.shouldUseDom(absent, "new", false, 2_000, 1_500)).toBe(true);
+    expect(policy.shouldUseDom(absent, "new", true, 2_000, 1_500)).toBe(false);
+  });
+
+  it("invalidates pre-0.9.2 localStorage cache entries", () => {
+    const now = Date.now();
+    const base = { createdAt: now, cacheVersion: 2, policyVersion: "2" };
+    expect(policy.isCacheEntryUsable(base, now, 1_000, "2", 2)).toBe(true);
+    expect(
+      policy.isCacheEntryUsable({ ...base, cacheVersion: undefined }, now, 1_000, "2", 2),
+    ).toBe(false);
+    expect(policy.isCacheEntryUsable({ ...base, cacheVersion: 1 }, now, 1_000, "2", 2)).toBe(false);
+    expect(policy.isCacheEntryUsable({ ...base, createdAt: now - 2_000 }, now, 1_000, "2", 2)).toBe(
+      false,
+    );
+    expect(policy.isCacheEntryUsable({ ...base, policyVersion: "1" }, now, 1_000, "2", 2)).toBe(
+      false,
+    );
+    expect(policy.isCacheEntryUsable(null, now, 1_000, "2", 2)).toBe(false);
+  });
+
+  it("labels all categories and parses keyed watch HTML", () => {
+    const labels = {
+      study_tech: "技術・仕事",
+      study_exam: "受験・語学",
+      study_culture: "教養・科学",
+      ent_game: "ゲーム",
+      ent_variety: "バラエティ",
+      ent_music: "音楽",
+      ent_sports: "スポーツ",
+      info_news: "ニュース",
+      useful_review: "レビュー",
+      other_other: "その他",
+    };
+    for (const [category, label] of Object.entries(labels)) {
+      expect(policy.getCategoryLabel(category)).toBe(label);
+    }
+    expect(policy.getCategoryLabel("unknown")).toBe("unknown");
+    expect(policy.getCategoryLabel(undefined)).toBe("不明");
+
+    const html = [
+      '<meta property="og:title" content="Feed your brain">',
+      '"videoDetails":{"videoId":"FZDImEiPgMk","title":"Feed your brain"}',
+      '"ownerChannelName":"BBC Learning English"',
+      '"shortDescription":"Our brain works very hard"',
+    ].join("\n");
+    expect(policy.parseWatchHtml(html, "FZDImEiPgMk")).toEqual({
+      title: "Feed your brain",
+      channel: "BBC Learning English",
+      description: "Our brain works very hard",
+    });
+    expect(policy.parseWatchHtml(html, "other-video")).toBeNull();
+  });
 });
 
 function jevSuccessResponse() {
@@ -426,7 +555,7 @@ describe("Classification logging on /classify", () => {
     const fetcher = vi.spyOn(globalThis, "fetch").mockResolvedValue(jevSuccessResponse());
     const { db, run, statements } = createMockDb();
     try {
-      const response = await worker.fetch(classifyRequest(video), {
+      const response = await worker.fetch(classifyRequest({ ...video, clientVersion: "0.9.2" }), {
         TYPESAFE_API_KEY: "jev-key",
         CLIENT_TOKEN: "client",
         DB: db,
@@ -446,7 +575,7 @@ describe("Classification logging on /classify", () => {
           "東大入試数学を解説します",
           "数学解説チャンネル",
           "大学受験向けの数学講義です",
-          "",
+          "0.9.2",
           "ent_variety",
           0.88,
           0.01,
@@ -620,8 +749,90 @@ describe("GET /logs", () => {
           category: "ent_variety",
           httpStatus: 200,
           policyVersion: "2",
+          probabilities: {
+            study_tech: 0.01,
+            study_exam: 0.01,
+            study_culture: 0.01,
+            ent_game: 0.01,
+            ent_variety: 0.94,
+            ent_music: 0.01,
+            ent_sports: 0.01,
+            info_news: 0.01,
+            useful_review: 0.01,
+            other_other: 0.01,
+          },
         }),
       ],
+    });
+  });
+
+  it("returns null probabilities when probabilities_json is invalid", async () => {
+    const row = {
+      id: 2,
+      created_at: "2026-09-20T00:00:00.000Z",
+      video_key: "abc",
+      url: "https://www.youtube.com/watch?v=abc",
+      title: "title",
+      channel: "channel",
+      description_prefix: "desc",
+      client_version: "0.9.2",
+      category: "ent_variety",
+      confidence: 0.88,
+      prob_study: 0,
+      prob_entertainment: 0.96,
+      prob_other: 0,
+      jev_latency_ms: 100,
+      error: null,
+      http_status: 200,
+      policy_version: "2",
+      probabilities_json: "not-json",
+    };
+    const { db } = createMockDb({ total: 1 }, { results: [row] });
+    const response = await worker.fetch(
+      new Request("https://guard.example/logs", {
+        headers: { Authorization: "Bearer client" },
+      }),
+      { TYPESAFE_API_KEY: "jev-key", CLIENT_TOKEN: "client", DB: db },
+    );
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      logs: [expect.objectContaining({ probabilities: null })],
+    });
+  });
+
+  it("returns null probabilities for legacy rows without probabilities_json", async () => {
+    const row = {
+      id: 3,
+      created_at: "2026-09-20T00:00:00.000Z",
+      video_key: "abc",
+      url: "https://www.youtube.com/watch?v=abc",
+      title: "title",
+      channel: "channel",
+      description_prefix: "desc",
+      client_version: "0.9.2",
+      category: "ent_variety",
+      confidence: 0.88,
+      prob_study: 0.02,
+      prob_entertainment: 0.96,
+      prob_other: 0.02,
+      jev_latency_ms: 100,
+      error: null,
+      http_status: 200,
+      policy_version: "1",
+      probabilities_json: null,
+    };
+    const { db } = createMockDb({ total: 1 }, { results: [row] });
+    const response = await worker.fetch(
+      new Request("https://guard.example/logs", {
+        headers: { Authorization: "Bearer client" },
+      }),
+      { TYPESAFE_API_KEY: "jev-key", CLIENT_TOKEN: "client", DB: db },
+    );
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      logs: [expect.objectContaining({ probabilities: null, probStudy: 0.02 })],
     });
   });
 
@@ -940,11 +1151,14 @@ describe("Response hardening", () => {
     const fetcher = vi.spyOn(globalThis, "fetch").mockResolvedValue(jevSuccessResponse());
     const { db, run, statements } = createMockDb();
     try {
-      const response = await worker.fetch(classifyRequest({ ...video, title: "x".repeat(600) }), {
-        TYPESAFE_API_KEY: "jev-key",
-        CLIENT_TOKEN: "client",
-        DB: db,
-      });
+      const response = await worker.fetch(
+        classifyRequest({ ...video, title: "x".repeat(600), clientVersion: "0.9.2" }),
+        {
+          TYPESAFE_API_KEY: "jev-key",
+          CLIENT_TOKEN: "client",
+          DB: db,
+        },
+      );
 
       expect(response.status).toBe(200);
       expect(run).toHaveBeenCalledTimes(2);
@@ -1009,6 +1223,7 @@ describe("Classification cache", () => {
     }),
     policy_version: "2",
     updated_at: new Date().toISOString(),
+    cache_version: CACHE_VERSION,
   };
 
   it("serves a fresh same-policy entry without calling Jev", async () => {
@@ -1036,6 +1251,27 @@ describe("Classification cache", () => {
     }
   });
 
+  it("does not write a cache row for a 0.9.1 client", async () => {
+    const fetcher = vi.spyOn(globalThis, "fetch").mockResolvedValue(jevSuccessResponse());
+    const { db, run, statements } = createMockDb();
+    try {
+      const response = await worker.fetch(classifyRequest({ ...video, clientVersion: "0.9.1" }), {
+        TYPESAFE_API_KEY: "jev-key",
+        CLIENT_TOKEN: "client",
+        DB: db,
+      });
+
+      expect(response.status).toBe(200);
+      // Only the classification log is written; the shared cache is untouched.
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(
+        statements.some((statement) => statement.sql.includes("INSERT INTO classification_cache")),
+      ).toBe(false);
+    } finally {
+      fetcher.mockRestore();
+    }
+  });
+
   it("ignores a stale entry and refreshes it from Jev", async () => {
     const fetcher = vi.spyOn(globalThis, "fetch").mockResolvedValue(jevSuccessResponse());
     const stale = {
@@ -1044,7 +1280,7 @@ describe("Classification cache", () => {
     };
     const { db } = createMockDb(stale, { results: [] });
     try {
-      const response = await worker.fetch(classifyRequest(video), {
+      const response = await worker.fetch(classifyRequest({ ...video, clientVersion: "0.9.2" }), {
         TYPESAFE_API_KEY: "jev-key",
         CLIENT_TOKEN: "client",
         DB: db,
@@ -1065,7 +1301,25 @@ describe("Classification cache", () => {
     const fetcher = vi.spyOn(globalThis, "fetch").mockResolvedValue(jevSuccessResponse());
     const { db } = createMockDb({ ...cachedRow, policy_version: "0" }, { results: [] });
     try {
-      const response = await worker.fetch(classifyRequest(video), {
+      const response = await worker.fetch(classifyRequest({ ...video, clientVersion: "0.9.2" }), {
+        TYPESAFE_API_KEY: "jev-key",
+        CLIENT_TOKEN: "client",
+        DB: db,
+      });
+
+      expect(response.status).toBe(200);
+      await expect(response.json()).resolves.toMatchObject({ cached: false });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+    } finally {
+      fetcher.mockRestore();
+    }
+  });
+
+  it("ignores a row written before the cache version existed", async () => {
+    const fetcher = vi.spyOn(globalThis, "fetch").mockResolvedValue(jevSuccessResponse());
+    const { db } = createMockDb({ ...cachedRow, cache_version: "" }, { results: [] });
+    try {
+      const response = await worker.fetch(classifyRequest({ ...video, clientVersion: "0.9.2" }), {
         TYPESAFE_API_KEY: "jev-key",
         CLIENT_TOKEN: "client",
         DB: db,
@@ -1124,7 +1378,10 @@ describe("Classification cache", () => {
 
     expect(statements[0]?.sql).toContain("INSERT INTO classification_cache");
     expect(statements[0]?.sql).toContain("ON CONFLICT(video_key)");
-    expect(statements[0]?.params).toEqual(expect.arrayContaining(["abc", "study_tech", 0.9, "2"]));
+    expect(statements[0]?.sql).toContain("cache_version");
+    expect(statements[0]?.params).toEqual(
+      expect.arrayContaining(["abc", "study_tech", 0.9, CACHE_VERSION]),
+    );
   });
 });
 
@@ -1144,6 +1401,15 @@ describe("Client version detection", () => {
     expect(isClientOutdated(LATEST_CLIENT_VERSION)).toBe(false);
     expect(isClientOutdated("manual-test")).toBe(false);
     expect(isClientOutdated(undefined)).toBe(true);
+  });
+
+  it("only lets 0.9.2 and newer write the shared cache", () => {
+    expect(canWriteClassificationCache("0.9.2")).toBe(true);
+    expect(canWriteClassificationCache("0.10.0")).toBe(true);
+    expect(canWriteClassificationCache("0.9.1")).toBe(false);
+    expect(canWriteClassificationCache("0.9.0")).toBe(false);
+    expect(canWriteClassificationCache(undefined)).toBe(false);
+    expect(canWriteClassificationCache("manual-test")).toBe(false);
   });
 
   it("exposes versions on GET /version without auth", async () => {
