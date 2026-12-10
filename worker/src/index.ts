@@ -21,9 +21,18 @@ export const POLICY_VERSION = "2";
 // SCRIPT_VERSION. /classify echoes this so old clients can warn about
 // missed updates (multi-browser usage). MIN_CLIENT_VERSION is the oldest
 // client that still blocks correctly; older ones get clientUpdateRequired.
-// (0.9.0 blocks fine, 0.9.1 only adds the update banner itself.)
-export const LATEST_CLIENT_VERSION = "0.9.1";
+// (0.9.0 blocks fine, 0.9.1 adds the update banner, 0.9.2 fixes stale
+// Shorts/autoplay metadata and the category labels.)
+export const LATEST_CLIENT_VERSION = "0.9.2";
 export const MIN_CLIENT_VERSION = "0.9.0";
+// Cache rows are keyed by videoKey and shared across browsers. Clients older
+// than 0.9.2 can send stale Shorts/autoplay titles, so they must not write
+// rows that newer clients will read.
+export const CACHE_WRITE_MIN_CLIENT_VERSION = "0.9.2";
+// Version of the shared cache row format. Rows written before this version
+// (empty string) are treated as misses so a pre-0.9.2 poisoned row cannot be
+// served after the client fix.
+export const CACHE_VERSION = "2";
 
 export type Category =
   | "study_tech"
@@ -178,6 +187,12 @@ export function isClientOutdated(clientVersion: string | undefined): boolean {
   const cmp = compareVersions(clientVersion, MIN_CLIENT_VERSION);
   if (Number.isNaN(cmp)) return false;
   return cmp < 0;
+}
+
+export function canWriteClassificationCache(clientVersion: string | undefined): boolean {
+  if (!clientVersion) return false;
+  const cmp = compareVersions(clientVersion, CACHE_WRITE_MIN_CLIENT_VERSION);
+  return !Number.isNaN(cmp) && cmp >= 0;
 }
 
 export function buildJevRequest(video: VideoMetadata): JevRequest {
@@ -364,6 +379,7 @@ interface ClassificationCacheRow {
   policy_version: string;
   updated_at: string;
   probabilities_json: string | null;
+  cache_version: string;
 }
 
 export async function readClassificationCache(
@@ -377,7 +393,7 @@ export async function readClassificationCache(
       .prepare(
         `SELECT video_key, category, confidence,
                 prob_study, prob_entertainment, prob_other,
-                probabilities_json,
+                probabilities_json, cache_version,
                 policy_version, updated_at
            FROM classification_cache
           WHERE video_key = ?`,
@@ -389,6 +405,9 @@ export async function readClassificationCache(
     return null;
   }
   if (!row || row.policy_version !== POLICY_VERSION || !isCategory(row.category)) {
+    return null;
+  }
+  if (row.cache_version !== CACHE_VERSION) {
     return null;
   }
   const updatedAt = Date.parse(row.updated_at ?? "");
@@ -445,9 +464,9 @@ export async function writeClassificationCache(
       `INSERT INTO classification_cache
          (video_key, url, title, channel, category, confidence,
           prob_study, prob_entertainment, prob_other,
-          probabilities_json,
+          probabilities_json, cache_version,
           policy_version, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(video_key) DO UPDATE SET
          url = excluded.url,
          title = excluded.title,
@@ -458,6 +477,7 @@ export async function writeClassificationCache(
          prob_entertainment = excluded.prob_entertainment,
          prob_other = excluded.prob_other,
          probabilities_json = excluded.probabilities_json,
+         cache_version = excluded.cache_version,
          policy_version = excluded.policy_version,
          updated_at = excluded.updated_at`,
     )
@@ -472,6 +492,7 @@ export async function writeClassificationCache(
       result.probabilities.ent_variety,
       result.probabilities.other_other,
       result.probabilitiesJson,
+      CACHE_VERSION,
       POLICY_VERSION,
       now,
       now,
@@ -636,7 +657,7 @@ async function handleClassify(
     await flushLog(
       (async () => {
         await logSuccess(env, video, videoKey, result, Date.now() - startedAt);
-        if (env.DB) {
+        if (env.DB && canWriteClassificationCache(video.clientVersion)) {
           try {
             await writeClassificationCache(env.DB, video, videoKey, result);
           } catch (error) {
@@ -720,7 +741,8 @@ async function handleGetLogs(request: Request, env: Env): Promise<Response> {
     const rows = await env.DB.prepare(
       `SELECT id, created_at, video_key, url, title, channel, description_prefix,
               client_version, category, confidence, prob_study, prob_entertainment,
-              prob_other, jev_latency_ms, error, http_status, policy_version
+              prob_other, jev_latency_ms, error, http_status, policy_version,
+              probabilities_json
          FROM classification_logs ${where}
         ORDER BY id DESC
         LIMIT ? OFFSET ?`,
@@ -1052,6 +1074,24 @@ interface ClassificationLogRow {
   error: string | null;
   http_status: number;
   policy_version: string;
+  probabilities_json: string | null;
+}
+
+function parseLogProbabilities(raw: string | null): Record<string, number> | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const probabilities: Record<string, number> = {};
+    for (const [category, value] of Object.entries(parsed)) {
+      if (isCategory(category) && typeof value === "number" && Number.isFinite(value)) {
+        probabilities[category] = value;
+      }
+    }
+    return Object.keys(probabilities).length > 0 ? probabilities : null;
+  } catch {
+    return null;
+  }
 }
 
 function toLogApiEntry(row: ClassificationLogRow): Record<string, unknown> {
@@ -1066,6 +1106,7 @@ function toLogApiEntry(row: ClassificationLogRow): Record<string, unknown> {
     clientVersion: row.client_version,
     category: row.category,
     confidence: row.confidence,
+    probabilities: parseLogProbabilities(row.probabilities_json),
     probStudy: row.prob_study,
     probEntertainment: row.prob_entertainment,
     probOther: row.prob_other,

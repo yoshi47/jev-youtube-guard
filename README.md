@@ -10,8 +10,9 @@ iPhone Safari Userscript
   -> TypeSafe Jev API
 ```
 
-対象は初期版では `youtube.com/watch` と `youtube.com/shorts` の動画ページだけです。
-`entertainment` かつ confidence が `0.6` 以上の動画にブロック画面を表示します。`study`、`other`、低confidence、APIエラーは通します。
+対象は `youtube.com/watch` と `youtube.com/shorts` の動画ページだけです。
+カテゴリは `study_tech` / `study_exam` / `study_culture` / `ent_game` / `ent_variety` / `ent_music` / `ent_sports` / `info_news` / `useful_review` / `other_other` の10種類です。
+`blockedCategories`（既定は `ent_game` / `ent_variety` / `ent_sports` / `useful_review`）かつ confidence が `0.6` 以上の動画にブロック画面を表示します。それ以外のカテゴリ、低confidence、APIエラーは通します。
 
 ## 必要なもの
 
@@ -91,7 +92,7 @@ pnpm build
 
 ## 判定ログ
 
-`/classify` への認証済みリクエストは全件、D1(`jev-youtube-guard-logs` / `classification_logs`)に記録されます。D1の作成とマイグレーションは `pnpm run setup` が済ませているので、ここでは見る方法だけ説明します。成功だけでなく、Jevエラーや不正リクエスト(400/502)も残ります。保存内容は `videoKey, url, title, channel, description先頭500字, clientVersion, category, confidence, 確率（probabilities_json）, policy_version, Jevレイテンシ, error, httpStatus` です。
+`/classify` への認証済みリクエストは全件、D1(`jev-youtube-guard-logs` / `classification_logs`)に記録されます。D1の作成とマイグレーションは `pnpm run setup` が済ませているので、ここでは見る方法だけ説明します。成功だけでなく、Jevエラーや不正リクエスト(400/401/502)も残ります。保存内容は `videoKey, url, title, channel, description先頭500字, clientVersion, category, confidence, 確率（probabilities_json）, policy_version, Jevレイテンシ, error, httpStatus` です。`GET /logs` は `probabilities` に全カテゴリの確率をパースして返します（旧policyや失敗行では `null`）。旧 `probStudy` / `probEntertainment` / `probOther` は互換用です。policy 2 以降の行では、それぞれ `study_tech` / `ent_variety` / `other_other` のみを表します。
 
 後から見るには、Userscriptと同じ `CLIENT_TOKEN` で `GET /logs` を叩きます。
 
@@ -100,11 +101,11 @@ curl -H "Authorization: Bearer $CLIENT_TOKEN" \
   "https://YOUR-WORKER-NAME.YOUR-SUBDOMAIN.workers.dev/logs?limit=50" | jq .
 ```
 
-クエリは `limit`(既定50/最大200)、`offset`、`category=study|entertainment|other`、`videoKey=<動画ID>`、`policyVersion=<ポリシーバージョン>`、`q=<title/channel/urlの部分一致>` が使えます。例: `.../logs?category=entertainment&limit=20`。
+クエリは `limit`(既定50/最大200)、`offset`、`category=<10カテゴリのいずれか>`、`videoKey=<動画ID>`、`policyVersion=<ポリシーバージョン>`、`q=<title/channel/urlの部分一致>` が使えます。例: `.../logs?category=ent_variety&limit=20`。
 
 ## 分類ポリシーのバージョン
 
-判定基準を変えるときは、Workerの `POLICY_VERSION` とUserscriptの `POLICY_VERSION` を一緒に上げ、Userscriptのバージョンも上げます(現在はポリシー `"2"`・スクリプト `0.9.1`)。応答・D1・キャッシュがすべてこの値でキー付けされるので、基準変更前の判定と混ざりません。古いキャッシュは自動で再判定になります。
+判定基準を変えるときは、Workerの `POLICY_VERSION` とUserscriptの `POLICY_VERSION` を一緒に上げ、Userscriptのバージョンも上げます(現在はポリシー `"2"`・スクリプト `0.9.2`)。応答・D1・キャッシュがすべてこの値でキー付けされるので、基準変更前の判定と混ざりません。古いキャッシュは自動で再判定になります。
 
 ## 更新漏れの検出 (複数ブラウザ用)
 
@@ -115,14 +116,14 @@ curl -H "Authorization: Bearer $CLIENT_TOKEN" \
 
 ```sh
 CLIENT_TOKEN=... WORKER_URL=https://YOUR-WORKER-NAME.YOUR-SUBDOMAIN.workers.dev pnpm check-versions
-# --limit=100 --latest=0.9.1 --no-fail も指定可
+# --limit=100 --latest=0.9.2 --no-fail も指定可
 ```
 
 バージョン確認だけなら認証不要の `GET /version` もあります:
 
 ```sh
 curl "https://YOUR-WORKER-NAME.YOUR-SUBDOMAIN.workers.dev/version" | jq .
-# {"policyVersion":"2","latestClientVersion":"0.9.1","minClientVersion":"0.9.1"}
+# {"policyVersion":"2","latestClientVersion":"0.9.2","minClientVersion":"0.9.0"}
 ```
 
 「この動画だけ表示する」を押した解除操作は `POST /allow` で `override_logs` に記録されます。Userscript(0.3.0以降)が自動で送るので手動操作は不要です。一覧は `GET /overrides`(`limit/offset/videoKey/q` 対応)で見られます。
@@ -152,7 +153,7 @@ curl -H "Authorization: Bearer $CLIENT_TOKEN" \
    - `init` 自体が出ない → 拡張機能がそのページで動いていない(@match外、無効化、アクセス未許可)
    - `metadata not found` → タイトル/チャンネル名が取れていない(常に許可になる)
    - `classify failed` → Workerへの通信失敗(401ならトークン不一致)
-   - `decision=ALLOW` → 判定は動いているがブロック条件(`entertainment` かつ信頼度0.6以上)に当たっていない
+   - `decision=ALLOW` → 判定は動いているが、ブロック条件（対象カテゴリかつ信頼度0.6以上）に当たっていない
 
 ## セキュリティ上の注意
 

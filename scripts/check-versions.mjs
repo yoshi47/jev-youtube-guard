@@ -5,7 +5,7 @@
  *
  * 使い方:
  *   CLIENT_TOKEN=... WORKER_URL=https://xxx.workers.dev pnpm check-versions
- *   CLIENT_TOKEN=... WORKER_URL=https://xxx.workers.dev pnpm check-versions -- --limit=100 --latest=0.9.1
+ *   CLIENT_TOKEN=... WORKER_URL=https://xxx.workers.dev pnpm check-versions -- --limit=100 --latest=0.9.2
  *
  * 終了コード: 更新が必要なクライアントが1件でもあれば 1
  */
@@ -43,7 +43,7 @@ async function resolveLatest() {
   } catch {
     // ignore: fallback below
   }
-  return "0.9.1";
+  return "0.9.2";
 }
 
 function compareVersions(a, b) {

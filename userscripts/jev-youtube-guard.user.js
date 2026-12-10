@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Jev YouTube Guard
 // @namespace    https://github.com/yoshi47/jev-youtube-guard
-// @version      0.9.1
-// @description  Block high-confidence entertainment videos using TypeSafe Jev.
+// @version      0.9.2
+// @description  Block high-confidence blocked-category videos using TypeSafe Jev.
 // @match        https://www.youtube.com/*
 // @match        https://youtube.com/*
 // @match        https://m.youtube.com/*
@@ -13,7 +13,7 @@
 // ==/UserScript==
 
 (() => {
-  const SCRIPT_VERSION = "0.9.1";
+  const SCRIPT_VERSION = "0.9.2";
   const CONFIG = {
     endpoint: "https://YOUR-WORKER-NAME.YOUR-SUBDOMAIN.workers.dev/classify",
     allowEndpoint: "https://YOUR-WORKER-NAME.YOUR-SUBDOMAIN.workers.dev/allow",
@@ -27,8 +27,15 @@
 
   const OVERRIDE_PREFIX = "jev-youtube-guard:allow:";
   const RESULT_PREFIX = "jev-youtube-guard:result:";
+  // Bump when the shape or trustworthiness of the cached result changes.
+  // 0.9.1 and older wrote results from possibly stale Shorts metadata.
+  const RESULT_CACHE_VERSION = 2;
   const RESULT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
   const CLASSIFICATION_TIMEOUT_MS = 10_000;
+  // YouTube keeps several Shorts reels mounted and updates the URL before the
+  // live DOM catches up. Give the keyed HTML fetch a moment before trusting
+  // the DOM so the previous video's title is not sent with the new videoKey.
+  const DOM_FALLBACK_GRACE_MS = 1_500;
   const OVERLAY_ID = "jev-youtube-guard-overlay";
   // Must match the Worker's POLICY_VERSION. Bump together when criteria change.
   const POLICY_VERSION = "2";
@@ -42,23 +49,29 @@
   // All categories the current Worker can return. An unknown category means
   // the Worker moved ahead (new POLICY_VERSION) while this browser still runs
   // an old script that can no longer block correctly.
-  const KNOWN_CATEGORIES = [
-    "study_tech",
-    "study_exam",
-    "study_culture",
-    "ent_game",
-    "ent_variety",
-    "ent_music",
-    "ent_sports",
-    "info_news",
-    "useful_review",
-    "other_other",
-  ];
+  const CATEGORY_LABELS = {
+    study_tech: "技術・仕事",
+    study_exam: "受験・語学",
+    study_culture: "教養・科学",
+    ent_game: "ゲーム",
+    ent_variety: "バラエティ",
+    ent_music: "音楽",
+    ent_sports: "スポーツ",
+    info_news: "ニュース",
+    useful_review: "レビュー",
+    other_other: "その他",
+  };
+  const KNOWN_CATEGORIES = Object.keys(CATEGORY_LABELS);
   const UPDATE_BANNER_ID = "jev-youtube-guard-update";
   const policy = {
     isTargetPage,
     shouldBlock,
     isDebugEnabled,
+    pickMetadata,
+    getCategoryLabel,
+    shouldUseDom,
+    parseWatchHtml,
+    isCacheEntryUsable,
   };
 
   globalThis.JevYouTubeGuardPolicy = policy;
@@ -161,6 +174,17 @@
     }
   }
 
+  // The URL can change before the debounced evaluation takes over. Release
+  // this run's pause/overlay so the next evaluation can start cleanly.
+  function abandonStaleRun(videoKey) {
+    if (getVideoKey(location.href) === videoKey) return false;
+    activeVideoKey = "";
+    stopPlaybackGuard(false);
+    hideOverlay();
+    scheduleEvaluate();
+    return true;
+  }
+
   async function evaluateCurrentVideoInner() {
     debugMode = DEBUG_FORCE_ON || isDebugEnabled(location.href);
     if (debugMode) installDebugPanel();
@@ -202,6 +226,7 @@
     const cached = readCachedResult(videoKey);
     if (cached) {
       dbg(`cache hit category=${cached.result.category} confidence=${cached.result.confidence}`);
+      if (abandonStaleRun(videoKey)) return;
       lastMetadata = cached.metadata;
       lastResult = cached.result;
       applyResult(cached.result, overrideKey, cached.metadata);
@@ -212,6 +237,7 @@
     const metaStartedAt = Date.now();
     const metadata = await readVideoMetadata(videoKey, () => currentToken === runToken);
     if (currentToken !== runToken) return;
+    if (abandonStaleRun(videoKey)) return;
 
     if (!metadata) {
       dbg("metadata not found within timeout, allow");
@@ -228,6 +254,7 @@
       const classifyStartedAt = Date.now();
       const result = await classify(metadata);
       if (currentToken !== runToken) return;
+      if (abandonStaleRun(videoKey)) return;
 
       dbg(
         `result category=${result.category} confidence=${result.confidence} (${Date.now() - classifyStartedAt}ms, total ${Date.now() - cacheStartedAt}ms)`,
@@ -244,6 +271,7 @@
       lastResult = result;
       applyResult(result, overrideKey, resultMetadata);
     } catch (error) {
+      if (currentToken !== runToken || abandonStaleRun(videoKey)) return;
       // A classifier outage must not prevent normal browsing.
       console.warn("[Jev YouTube Guard] classification failed", error);
       dbg(`classify failed: ${error instanceof Error ? error.message : error}`);
@@ -298,10 +326,11 @@
     dbg(`decision=${shouldBlock(result) ? "BLOCK" : "ALLOW"}`);
     lastMetadata = metadata ?? lastMetadata;
     lastResult = result ?? lastResult;
+    const categoryLabel = getCategoryLabel(result?.category);
     if (shouldBlock(result)) {
       // Guard stays on: the video remains paused behind the block screen.
       pauseAllVideos();
-      showOverlay("エンタメ判定のためブロックしました", () => {
+      showOverlay(`${categoryLabel}判定のためブロックしました`, () => {
         storageSet(overrideKey, "1");
         void reportOverride({
           videoKey: metadata?.videoKey || getVideoKey(location.href),
@@ -313,17 +342,11 @@
         hideOverlay();
       });
     } else {
-      const category =
-        result?.category === "study"
-          ? "勉強用"
-          : result?.category === "entertainment"
-            ? "エンタメ候補（信頼度が閾値未満）"
-            : "その他";
       const confidence = Number.isFinite(result?.confidence)
         ? ` ${Math.round(result.confidence * 100)}%`
         : "";
       stopPlaybackGuard(true);
-      showResultStatus(`Jev判定: ${category}${confidence}・許可`);
+      showResultStatus(`Jev判定: ${categoryLabel}${confidence}・許可`);
     }
   }
 
@@ -338,12 +361,10 @@
       const raw = storageGet(`${RESULT_PREFIX}${videoKey}`);
       if (!raw) return null;
       const cached = JSON.parse(raw);
-      if (Date.now() - cached.createdAt > RESULT_TTL_MS) {
-        storageRemove(`${RESULT_PREFIX}${videoKey}`);
-        return null;
-      }
-      if (cached.policyVersion !== POLICY_VERSION) {
-        dbg(`cache policy mismatch (cached=${cached.policyVersion}), re-classify`);
+      if (
+        !isCacheEntryUsable(cached, Date.now(), RESULT_TTL_MS, POLICY_VERSION, RESULT_CACHE_VERSION)
+      ) {
+        dbg("cache invalid, re-classify");
         storageRemove(`${RESULT_PREFIX}${videoKey}`);
         return null;
       }
@@ -353,10 +374,17 @@
     }
   }
 
+  function isCacheEntryUsable(cached, now, ttlMs, policyVersion, cacheVersion) {
+    if (!cached || typeof cached !== "object") return false;
+    if (typeof cached.createdAt !== "number" || now - cached.createdAt > ttlMs) return false;
+    return cached.cacheVersion === cacheVersion && cached.policyVersion === policyVersion;
+  }
+
   function writeCachedResult(videoKey, result, metadata) {
     storageSet(
       `${RESULT_PREFIX}${videoKey}`,
       JSON.stringify({
+        cacheVersion: RESULT_CACHE_VERSION,
         createdAt: Date.now(),
         policyVersion: POLICY_VERSION,
         result,
@@ -390,34 +418,89 @@
     }
   }
 
-  async function readVideoMetadata(videoKey, isActive) {
-    const active = typeof isActive === "function" ? isActive : () => true;
-    const deadline = Date.now() + 10_000;
-    let attempts = 0;
-    let htmlFallback = null;
-    // Race DOM against same-origin HTML from the start: on m.youtube.com the
-    // DOM path usually loses, so waiting 3s before fetching just adds latency.
-    // The fetch is aborted on timeout or when a newer video takes over.
-    const htmlController = new AbortController();
-    const htmlTimeoutId = setTimeout(() => htmlController.abort(), 8000);
-    void fetchHtmlMetadata(videoKey, htmlController.signal).then((result) => {
-      clearTimeout(htmlTimeoutId);
-      if (!active()) return;
-      htmlFallback = result;
-      if (result)
-        dbg(`html fetch ready: title=${result.title.length}ch channel=${result.channel.length}ch`);
-      else dbg("html fetch empty");
-    });
-    while (Date.now() < deadline) {
-      // A newer navigation already owns the guard: stop burning cycles.
-      if (!active()) {
-        clearTimeout(htmlTimeoutId);
-        htmlController.abort();
-        return null;
+  // Pure selection so the stale-DOM bug is testable: player metadata is only
+  // trusted when its videoId matches the current video. HTML is fetched with
+  // the videoKey, so it wins over the live DOM during SPA transitions.
+  function pickMetadata(videoKey, player, html, dom, domAllowed) {
+    const playerMatches = Boolean(player?.fromPlayer && player.videoId === videoKey);
+    if (playerMatches && player.title && player.author) {
+      return {
+        source: "player response",
+        title: player.title,
+        channel: player.author,
+        description: player.description ?? "",
+      };
+    }
+    if (html?.title && html.channel) {
+      return {
+        source: "html fetch",
+        title: html.title,
+        channel: html.channel,
+        description: html.description ?? "",
+      };
+    }
+    if (domAllowed && dom?.title && dom.channel) {
+      return {
+        source: "dom",
+        title: dom.title,
+        channel: dom.channel,
+        description: dom.description ?? "",
+      };
+    }
+    return null;
+  }
+
+  function getCategoryLabel(category) {
+    return CATEGORY_LABELS[category] ?? category ?? "不明";
+  }
+
+  function shouldUseDom(player, videoKey, htmlReady, elapsedMs, graceMs) {
+    // A player response that exists but has no videoId is treated as
+    // unverified: wait for the keyed HTML rather than trusting the DOM.
+    const playerUnverified = Boolean(player?.fromPlayer) && player.videoId !== videoKey;
+    return !htmlReady && !playerUnverified && elapsedMs >= graceMs;
+  }
+
+  // DOM fallback, used only after pickMetadata finds neither a matching
+  // player response nor the keyed HTML. Shorts keeps several reels mounted,
+  // so when the active reel exists, resolve all fields only inside it.
+  function readDomMetadata() {
+    const isShortsPage = location.pathname.startsWith("/shorts/");
+    const activeReel = isShortsPage
+      ? document.querySelector("ytd-reel-video-renderer[is-active]") ||
+        document.querySelector("ytm-reel-video-renderer[is-active]")
+      : null;
+    if (isShortsPage) {
+      if (!activeReel) {
+        // Never fall back to page-wide reel selectors on Shorts: they can
+        // belong to a preloaded reel and reintroduce the metadata mixing bug.
+        return { title: "", channel: "", description: "" };
       }
-      attempts++;
-      const player = getPlayerDetails();
-      const title =
+      return {
+        title:
+          activeReel.querySelector("h2.reel-player-header-title")?.textContent?.trim() ||
+          activeReel.querySelector(".slim-video-information-title")?.textContent?.trim() ||
+          activeReel.querySelector("#slim-video-information-title")?.textContent?.trim() ||
+          activeReel.querySelector("ytm-video-title")?.textContent?.trim() ||
+          activeReel.querySelector(".video-title")?.textContent?.trim() ||
+          "",
+        channel:
+          activeReel.querySelector(".slim-video-information-channel")?.textContent?.trim() ||
+          activeReel.querySelector("#slim-video-information-channel")?.textContent?.trim() ||
+          activeReel.querySelector("ytm-channel-name")?.textContent?.trim() ||
+          activeReel.querySelector(".channel-name")?.textContent?.trim() ||
+          activeReel.querySelector(".owner-channel-name")?.textContent?.trim() ||
+          activeReel.querySelector('a[href^="/@"]')?.textContent?.trim() ||
+          activeReel.querySelector('a[href*="/channel/"]')?.textContent?.trim() ||
+          "",
+        description:
+          activeReel
+            .querySelector("ytd-text-inline-expander#description-inline-expander, #description")
+            ?.textContent?.trim() || "",
+      };
+    }
+    return {
+      title:
         findText([
           "h1.ytd-watch-metadata yt-formatted-string",
           "h1 yt-formatted-string",
@@ -433,12 +516,10 @@
           "ytm-video-title",
           ".video-title",
         ]) ||
-        player.title ||
-        htmlFallback?.title ||
         metaContent('meta[property="og:title"]') ||
         metaContent('meta[name="title"]') ||
-        document.title.replace(/\s*-\s*YouTube\s*$/, "").trim();
-      const channel =
+        document.title.replace(/\s*-\s*YouTube\s*$/, "").trim(),
+      channel:
         findText([
           "ytd-watch-metadata ytd-channel-name a",
           "#owner ytd-channel-name a",
@@ -456,23 +537,72 @@
           ".owner-channel-name",
         ]) ||
         findHandleText() ||
-        player.author ||
-        htmlFallback?.channel ||
         metaContent('[itemprop="author"] [itemprop="name"]') ||
-        metaContent('[itemprop="author"]');
+        metaContent('[itemprop="author"]'),
+      description:
+        findText(["ytd-text-inline-expander#description-inline-expander", "#description"]) ||
+        metaContent('meta[name="description"]') ||
+        "",
+    };
+  }
 
-      if (title && channel) {
-        if (htmlFallback && !player.fromPlayer) dbg(`metadata via html fetch (${attempts})`);
-        else if (player.fromPlayer && !findText(["h1 yt-formatted-string"])) {
-          dbg(`metadata via player response (attempt ${attempts})`);
-        }
+  async function readVideoMetadata(videoKey, isActive) {
+    const active = typeof isActive === "function" ? isActive : () => true;
+    const startedAt = Date.now();
+    const deadline = startedAt + 10_000;
+    const sourceUrl = location.href;
+    let attempts = 0;
+    let htmlFallback = null;
+    // Fetch the keyed watch HTML in parallel with the DOM. A player response
+    // whose videoId matches is used immediately; otherwise this HTML is the
+    // first reliable fallback because it can only describe videoKey.
+    const htmlController = new AbortController();
+    const htmlTimeoutId = setTimeout(() => htmlController.abort(), 8000);
+    void fetchHtmlMetadata(videoKey, htmlController.signal).then((result) => {
+      clearTimeout(htmlTimeoutId);
+      if (!active()) return;
+      htmlFallback = result;
+      if (result)
+        dbg(`html fetch ready: title=${result.title.length}ch channel=${result.channel.length}ch`);
+      else dbg("html fetch empty");
+    });
+    while (Date.now() < deadline) {
+      // A newer navigation already owns the guard: stop burning cycles.
+      if (!active()) {
+        clearTimeout(htmlTimeoutId);
+        htmlController.abort();
+        return null;
+      }
+      // The URL can move before the new run starts. Never return metadata
+      // captured for the previous video.
+      if (getVideoKey(location.href) !== videoKey) {
+        // oxlint-disable-next-line no-await-in-loop
+        await delay(250);
+        continue;
+      }
+      attempts++;
+      const player = getPlayerDetails();
+      const domAllowed = shouldUseDom(
+        player,
+        videoKey,
+        Boolean(htmlFallback),
+        Date.now() - startedAt,
+        DOM_FALLBACK_GRACE_MS,
+      );
+      const picked = pickMetadata(
+        videoKey,
+        player,
+        htmlFallback,
+        domAllowed ? readDomMetadata() : null,
+        domAllowed,
+      );
+      if (picked) {
+        dbg(`metadata via ${picked.source} (attempt ${attempts})`);
         return {
-          url: location.href,
-          title,
-          channel,
-          description:
-            player.description ||
-            findText(["ytd-text-inline-expander#description-inline-expander", "#description"]),
+          url: sourceUrl,
+          title: picked.title,
+          channel: picked.channel,
+          description: picked.description,
           videoKey,
           clientVersion: SCRIPT_VERSION,
         };
@@ -480,7 +610,7 @@
       // One line per ~2s so the panel stays readable.
       if (attempts === 1 || attempts % 8 === 0) {
         dbg(
-          `waiting metadata (${attempts}): title=${title.length}ch channel=${channel.length}ch player=${player.found ? "y" : "n"} html=${htmlFallback ? "y" : "n"}`,
+          `waiting metadata (${attempts}): player=${player.found ? "y" : "n"} html=${htmlFallback ? "y" : "n"}`,
         );
       }
       // Polling loop: each wait must finish before the next DOM read.
@@ -504,20 +634,31 @@
         signal,
       });
       if (!response.ok) return null;
-      const html = await response.text();
-      const titleRaw = html.match(/<meta[^>]+property="og:title"[^>]+content="([^"]+)"/)?.[1] ?? "";
-      const channelRaw =
-        html.match(/"ownerChannelName":"((?:[^"\\]|\\.)*)"/)?.[1] ??
-        html.match(/"author":"((?:[^"\\]|\\.)*)"/)?.[1] ??
-        html.match(/<meta[^>]+name="author"[^>]+content="([^"]+)"/)?.[1] ??
-        "";
-      const title = decodeHtml(unescapeJsonString(titleRaw)).trim();
-      const channel = unescapeJsonString(channelRaw).trim();
-      if (!title || !channel) return null;
-      return { title, channel };
+      return parseWatchHtml(await response.text(), videoKey);
     } catch {
       return null;
     }
+  }
+
+  // The keyed HTML can still redirect to a different/unavailable video. Require
+  // the player's videoId marker so a 200 page for another video is rejected.
+  function parseWatchHtml(html, videoKey) {
+    if (!html || !html.includes(`"videoDetails":{"videoId":"${videoKey}"`)) return null;
+    const titleRaw = html.match(/<meta[^>]+property="og:title"[^>]+content="([^"]+)"/)?.[1] ?? "";
+    const channelRaw =
+      html.match(/"ownerChannelName":"((?:[^"\\]|\\.)*)"/)?.[1] ??
+      html.match(/"author":"((?:[^"\\]|\\.)*)"/)?.[1] ??
+      html.match(/<meta[^>]+name="author"[^>]+content="([^"]+)"/)?.[1] ??
+      "";
+    const descriptionRaw = html.match(/"shortDescription":"((?:[^"\\]|\\.)*)"/)?.[1] ?? "";
+    const title = decodeHtml(unescapeJsonString(titleRaw)).trim();
+    const channel = unescapeJsonString(channelRaw).trim();
+    if (!title || !channel) return null;
+    return {
+      title,
+      channel,
+      description: unescapeJsonString(descriptionRaw).slice(0, 8000),
+    };
   }
 
   function unescapeJsonString(raw) {
@@ -542,14 +683,18 @@
 
   // window.ytInitialPlayerResponse is refreshed on SPA navigations while
   // <head> meta tags stay stale, so it is the most reliable SPA fallback.
+  // videoId is used to reject a response that still belongs to the previous
+  // video during a Shorts swipe or autoplay transition.
   function getPlayerDetails() {
     try {
       const response = window.ytInitialPlayerResponse;
       const details = response?.videoDetails;
       if (details && typeof details === "object") {
+        const videoId = typeof details.videoId === "string" ? details.videoId : "";
         const title = typeof details.title === "string" ? details.title.trim() : "";
         const author = typeof details.author === "string" ? details.author.trim() : "";
         return {
+          videoId,
           title,
           author,
           description:
@@ -560,9 +705,23 @@
           fromPlayer: Boolean(title || author),
         };
       }
-      return { title: "", author: "", description: "", found: false, fromPlayer: false };
+      return {
+        videoId: "",
+        title: "",
+        author: "",
+        description: "",
+        found: false,
+        fromPlayer: false,
+      };
     } catch {
-      return { title: "", author: "", description: "", found: false, fromPlayer: false };
+      return {
+        videoId: "",
+        title: "",
+        author: "",
+        description: "",
+        found: false,
+        fromPlayer: false,
+      };
     }
   }
 
@@ -579,7 +738,13 @@
         body: JSON.stringify(metadata),
         signal: controller.signal,
       });
-      if (!response.ok) throw new Error(`Worker request failed: ${response.status}`);
+      if (!response.ok) {
+        throw new Error(
+          response.status === 401
+            ? "Worker request failed: 401 (CLIENT_TOKEN 不一致)"
+            : `Worker request failed: ${response.status}`,
+        );
+      }
       return response.json();
     } finally {
       clearTimeout(timeoutId);
